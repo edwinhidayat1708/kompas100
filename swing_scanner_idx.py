@@ -169,6 +169,7 @@ CORR_MAX = 0.75
 CORR_WIN = 60
 ENTRY_CHASE_ATR = 0.5          # open > close + 0,5 ATR => trade dilewati
 SHADOW_MAX = 15                # maksimal kandidat shadow yang dicatat per hari
+FALLBACK_Q = 0.90              # saat validasi gagal: kandidat shadow memakai persentil ke-90 skor OOF (hanya dicatat)
 LOG_PATH = "signals_log.csv"
 
 FEATURES = [
@@ -433,8 +434,8 @@ def sanitize_universe(frames: dict):
         keep = []
         for b, r in evs:
             dt = clean[t].index[b]
-            n_conf = 1 + sum(1 for t2, d2, r2 in pts
-                             if t2 != t and (r2 > 1) == (r > 1) and abs((d2 - dt).days) <= UNIT_CONFIRM_DAYS)
+            n_conf = 1 + len({t2 for t2, d2, r2 in pts      # saham UNIK, bukan jumlah event
+                              if t2 != t and (r2 > 1) == (r > 1) and abs((d2 - dt).days) <= UNIT_CONFIRM_DAYS})
             if n_conf >= UNIT_CONFIRM_MIN:
                 keep.append((b, r))
                 log.warning("%s pergeseran satuan volume %s (x%g) DIKONFIRMASI %d saham -> histori dikoreksi.",
@@ -775,14 +776,16 @@ def select_threshold(oof: pd.DataFrame, corr_cache):
     if gate.sum() == 0:
         return None, trade_stats(oof.iloc[0:0])
     base = trade_stats(select_trades(oof[gate], None, max_n=None))       # semua kandidat, hanya kunci posisi
-    best = None
+    best, scan = None, []
     for thr in np.unique(np.quantile(oof.loc[gate, "p"], np.linspace(0.50, 0.995, 100))):
         st = trade_stats(select_trades(oof[gate & (oof["p"] >= thr)], corr_cache))
+        scan.append((float(thr), st["n"], st["expR"]))
         if st["n"] < MIN_OOF_TRADES or not st["expR"] >= MIN_EXP_R:
             continue
         score = st["expR"] * np.sqrt(st["n"])
         if best is None or score > best["score"]:
             best = dict(st, thr=float(thr), score=float(score))
+    base["scan"] = scan                      # diagnosa: seberapa dekat threshold terbaik dengan gerbang
     return best, base
 
 
@@ -923,7 +926,8 @@ def log_summary(lg: pd.DataFrame) -> str:
     n_skip = int((sent["status"] == "SKIPPED").sum())
     shadow = lg[(lg["sent"].astype(float) == 0) & lg["status"].isin(DONE)]
     extra = []
-    for tag, label in (("OK", "shadow"), ("RISKOFF", "shadow risk-off")):
+    for tag, label in (("OK", "shadow"), ("RISKOFF", "shadow risk-off"),
+                       ("NOVALID", "shadow tanpa validasi"), ("NOVALID_RISKOFF", "shadow tanpa validasi+risk-off")):
         s = shadow[shadow["tag"] == tag]
         if len(s):
             extra.append(f"{label}: {_exp_txt(s)}")
@@ -937,6 +941,23 @@ def log_summary(lg: pd.DataFrame) -> str:
             f"SL {int((closed.status == 'SL').sum())} / TO {int((closed.status == 'TIMEOUT').sum())} | "
             f"winrate(TP) {100 * (closed.status == 'TP').mean():.0f}% | expectancy {r.mean():+.2f}R | "
             f"PF {pf:.2f} | {n_open} berjalan, {n_skip} dilewati gap{tail}")
+
+
+def make_log_row(r, signal_date, sent, tag):
+    return dict(signal_date=signal_date, ticker=r["ticker"], prob=round(float(r["p"]), 4), sent=sent,
+                tag=tag, close=float(r["Close"]), atr=float(r["ATR14"]), entry_date=pd.NaT,
+                entry_price=np.nan, tp=np.nan, sl=np.nan, status="PENDING", exit_date=pd.NaT,
+                exit_price=np.nan, R_net=np.nan, days_held=np.nan)
+
+
+def merge_new(lg: pd.DataFrame, rows: list, dry_run: bool) -> pd.DataFrame:
+    if dry_run or not rows:
+        return lg
+    new = pd.DataFrame(rows, columns=LOG_COLS)
+    if len(lg):
+        dup = lg.set_index(["ticker", "signal_date"]).index
+        new = new[~new.set_index(["ticker", "signal_date"]).index.isin(dup)]
+    return pd.concat([lg, new], ignore_index=True) if len(new) else lg
 
 
 def trade_plan(row) -> dict:
@@ -1092,9 +1113,38 @@ def main(argv=None) -> int:
             f"tidak ada threshold dengan expectancy ≥ {MIN_EXP_R:+.2f}R & ≥ {MIN_OOF_TRADES} trade "
             f"(aturan live: maks {MAX_SIGNALS}/hari, korelasi, kunci posisi; "
             f"baseline semua kandidat: {base['expR']:+.2f}R, n={base['n']})")
+        diag, rows = [], []
+        if oof is not None and base is not None and base["n"] > 0:
+            diag.append(f"Baseline: TP {100 * base['tp']:.0f}% / SL {100 * base['sl']:.0f}% / TO {100 * base['to']:.0f}%")
+            scan = [x for x in base.get("scan", []) if np.isfinite(x[2])]
+            near = sorted([x for x in scan if x[1] >= 30], key=lambda x: -x[2])[:3]
+            diag.append("Threshold terdekat (n ≥ 30): " + "; ".join(
+                f"thr {t:.3f}: {n} trade, {e:+.2f}R" for t, n, e in near) if near
+                else "Tidak ada threshold dengan ≥ 30 trade yang bisa dievaluasi.")
+        # Validasi gagal tetap tidak boleh menghentikan pengumpulan bukti: catat kandidat sebagai SHADOW saja.
+        if oof is not None and len(live):
+            g = oof["Regime_OK"].astype(bool) if REGIME_GATE else pd.Series(True, index=oof.index)
+            if g.sum() > 0:
+                fb_thr = float(np.quantile(oof.loc[g, "p"], FALLBACK_Q))
+                mdl = fit_model(labeled[FEATURES], labeled["Y"].astype(int))
+                el = live[live["Elig_Stock"]].copy()
+                el["p"] = mdl.predict_proba(el[FEATURES])[:, 1] if len(el) else []
+                cd = el[el["p"] >= fb_thr]
+                open_nv = set(lg.loc[lg["status"].isin(["PENDING", "OPEN"]), "ticker"])
+                roff = REGIME_GATE and not regime_ok
+                if roff:
+                    pk = cd[~cd["ticker"].isin(open_nv)].sort_values("p", ascending=False).head(SHADOW_MAX)
+                else:
+                    s1, s2 = pick_signals(cd, corr_cache, int(live_all["dpos"].iloc[0]), open_nv)
+                    pk = pd.concat([s1, s2])
+                tg = "NOVALID_RISKOFF" if roff else "NOVALID"
+                rows = [make_log_row(r, last_date, 0, tg) for _, r in pk.iterrows()]
+                diag.append(f"Shadow tanpa validasi (thr fallback = persentil {int(100 * FALLBACK_Q)} OOF, "
+                            f"{fb_thr:.3f}): {len(rows)} kandidat dicatat, TIDAK dikirim.")
         return finish("\n".join(header + ["", f"ℹ️ <b>Tidak ada sinyal.</b> Model belum lolos validasi: "
-                                              f"{html.escape(why)}.",
-                                          "Ini hasil validasi, bukan error data.", "", log_summary(lg)]), lg)
+                                              f"{html.escape(why)}."] + [html.escape(x) for x in diag]
+                                 + ["Ini hasil validasi, bukan error data.", "", log_summary(lg)]),
+                      merge_new(lg, rows, args.dry_run))
 
     iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip").fit(oof["p"], oof["Y"].astype(int))
     val = [f"Validasi OOF (thr={best['thr']:.3f}): {best['n']} trade | TP {100 * best['tp']:.0f}% / "
