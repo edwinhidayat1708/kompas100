@@ -1,37 +1,40 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-KOMPAS100 SWING SCANNER V8
-==========================
-Implementasi langkah 1-6 hasil review:
+KOMPAS100 SWING SCANNER V8.1
+============================
+V8 UTUH (7 filter, 18 fitur, pencarian threshold OOF, kalibrasi isotonic) + empat perbaikan:
 
-  1. Bug fix      : ATR benar, baris live tidak ikut dilatih, inf -> NaN, MultiIndex yfinance,
-                    bar harian yang belum final dibuang, data macro disejajarkan tanpa look-ahead.
-  2. Metodologi   : label triple-barrier berbasis ATR, entry di OPEN hari berikutnya, stop menang
-                    jika target & stop kena di hari yang sama, biaya transaksi masuk hitungan,
-                    SATU model gabungan (panel) untuk semua saham, walk-forward dengan purge gap,
-                    kalibrasi probabilitas, threshold dipilih dari expectancy out-of-sample.
-  3. Fitur        : satu tesis (breakout continuation setelah kompresi, di tren naik, saham
-                    pemimpin). RSI dibuang -> diganti Ext_MA20_ATR sebagai penjaga overextended.
-  4. Filter IDX   : nilai transaksi Rp, harga minimum, tick size (fraksi harga), filter perilaku
-                    spekulatif (relatif terhadap universe), regime gate IHSG + breadth.
-  5. Risk/Output  : RR, stop/target dibulatkan ke tick, batas entry (jangan kejar gap), time stop,
-                    maksimal N sinyal, filter korelasi, pesan Telegram HTML + chunking.
-  6. Forward-test : setiap sinyal dicatat ke signals_log.csv dan dievaluasi otomatis di run
-                    berikutnya (winrate & expectancy riil out-of-sample).
-
-Peran fitur (tidak ada yang saling bertentangan, semuanya satu tesis):
-  Konteks tren   : Dist_MA200, MA50_Slope, ATR_Pct
-  Setup (early)  : ATR_Compress, BB_Width_Rel, Dist_High20_ATR
-  Trigger        : Range_Expansion, Value_Ratio, CLV
-  Kepemimpinan   : RS20, RS60, RS_Rank
-  Penjaga telat  : Ext_MA20_ATR
-  Regime/makro   : IHSG_vs_MA50, Breadth50, Cross_Asset_Div, SP500_Ret5, USDIDR_Ret5
+  A. Selaraskan backtest dengan live (inti)
+     1. Satu aturan entry: sinyal dari close T, entry di OPEN T+1. Jika open > close + ENTRY_CHASE_ATR x ATR
+        trade DILEWATI - aturan ini sekarang ikut di label training, evaluasi OOF, dan forward-test log
+        (dulu hanya ada di pesan Telegram, tidak pernah diuji).
+     2. Pesan Telegram memberi stop/target sebagai JARAK dari entry aktual (bukan harga mati dari close).
+        Aturan "geser stop ke breakeven" dihapus karena tidak pernah disimulasikan.
+     3. Evaluasi OOF (select_threshold) memakai aturan pemilihan yang SAMA dengan live: maksimal MAX_SIGNALS
+        per hari, filter korelasi 60 hari, dan kunci posisi (saham yang masih berjalan tidak dipilih lagi;
+        lama posisi = hari keluar sebenarnya, bukan HORIZON penuh).
+  B. Perbaikan data
+     4. CA_DOWN 0,70 -> 0,60: crash nyata (ARB, rasio ~0,65) tidak lagi dianggap aksi korporasi dan dihapus.
+     5. fix_volume_units dibatasi: band 80-125x (bukan 60-170x), jendela median 20 hari, dan HANYA diterapkan
+        jika >= UNIT_CONFIRM_MIN saham menunjukkan pergeseran searah di sekitar tanggal yang sama
+        (pergeseran satuan Yahoo itu massal; lonjakan volume nyata itu per-saham).
+  C. Operasional
+     6. Bug Telegram: '<' mentah di parse_mode=HTML diganti &lt;; jika Telegram tetap menolak (400 parse),
+        pesan dikirim ulang sebagai teks polos. Kegagalan kirim -> exit code 2.
+     7. Kalender libur BEI (HOLIDAYS + holidays.txt) dipakai di expected_trading_day, diagnosa data basi,
+        dan guard 'hari ini libur' (tidak mengirim ulang sinyal kemarin).
+  D. Shadow log
+     8. Semua kandidat lolos threshold yang TIDAK dikirim (kena korelasi / batas jumlah) dicatat di log
+        dengan sent=0. Saat regime RISK-OFF, kandidat tetap dicatat (tag=RISKOFF) sehingga nilai gerbang
+        regime bisa diukur. Ringkasan forward-test memisahkan sinyal terkirim dan shadow.
+     9. Sinyal PENDING tidak lagi tersangkut jika sahamnya tersaring filter spekulatif.
 
 Dependensi : pip install pandas numpy yfinance xgboost scikit-learn requests
 Env        : TELEGRAM_TOKEN, TELEGRAM_CHAT_ID (opsional)
 Jalankan   : python scanner_v8.py            (live)
              python scanner_v8.py --dry-run  (cetak pesan, tidak kirim Telegram, tidak tulis log)
+             python scanner_v8.py --force    (abaikan cek libur / data belum update)
 """
 from __future__ import annotations
 
@@ -39,10 +42,11 @@ import argparse
 import html
 import logging
 import os
+import re
 import sys
 import time
 import warnings
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -76,7 +80,7 @@ KOMPAS100 = [
 BIG4 = ["BBCA.JK", "BBRI.JK", "BMRI.JK", "BBNI.JK"]
 
 # --- Data
-YEARS_BACK = 7                 # jendela data training: tepat 7 tahun ke belakang dari hari run
+YEARS_BACK = 7
 SCAN_TIME_WIB = "18:00"        # jadwal run (diatur di .github/workflows/scanner.yml, cron 11:00 UTC)
 
 
@@ -84,49 +88,87 @@ def history_window():
     """(start, end) eksplisit. 'period=7y' bukan period resmi yfinance, jadi dipakai tanggal."""
     today = datetime.now(ZoneInfo("Asia/Jakarta")).date()
     start = (pd.Timestamp(today) - pd.DateOffset(years=YEARS_BACK)).date()
-    return start.isoformat(), None          # end=None -> yfinance memakai 'sekarang'; tidak ada batas atas buatan
-MIN_HISTORY = 260              # minimal jumlah bar per saham (MA200 + warm-up)
-MIN_UNIVERSE_OK = 0.70         # jika data yang berhasil < 70% universe -> run dianggap GAGAL
+    return start.isoformat(), None
+
+
+MIN_HISTORY = 260
+MIN_UNIVERSE_OK = 0.70
 WIB = ZoneInfo("Asia/Jakarta")
-MARKET_FINAL_TIME = dtime(16, 30)   # bar hari ini dianggap final setelah jam ini (WIB)
-RETRY_ATTEMPTS = 3             # jika bar hari ini belum muncul di Yahoo, coba lagi sebanyak ini
-RETRY_WAIT_SEC = 8 * 60        # jeda antar percobaan (detik)
-MAX_MISSING_BARS_OK = 2        # >= 3 hari bursa tertinggal = dianggap masalah data, bukan libur biasa
-FETCH_DIAG: dict = {}          # diagnostik pengambilan data terakhir (dipakai untuk menjelaskan penyebab data basi)
+MARKET_FINAL_TIME = dtime(16, 30)
+RETRY_ATTEMPTS = 3
+RETRY_WAIT_SEC = 8 * 60
+MAX_MISSING_BARS_OK = 2
+FETCH_DIAG: dict = {}
+
+# --- Kalender libur BEI. Isi/lengkapi dari kalender resmi BEI (libur nasional + cuti bersama).
+# Cara termudah: buat file holidays.txt di repo, satu tanggal per baris (YYYY-MM-DD), '#' = komentar.
+HOLIDAYS_FILE = "holidays.txt"
+
+
+def _load_holidays(path: str = HOLIDAYS_FILE) -> set:
+    hs = {"2026-12-25", "2027-01-01"}                 # hanya yang pasti; sisanya lewat holidays.txt
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            for ln in fh:
+                ln = ln.split("#")[0].strip()
+                if not ln:
+                    continue
+                try:
+                    hs.add(pd.Timestamp(ln).date().isoformat())
+                except Exception:                      # noqa: BLE001
+                    pass
+    return hs
+
+
+HOLIDAYS = _load_holidays()
+
+
+def is_trading_day(d) -> bool:
+    return d.weekday() < 5 and d.isoformat() not in HOLIDAYS
+
 
 # --- Label triple-barrier (semua dalam kelipatan ATR14 pada hari sinyal)
 TP_ATR = 2.5
 SL_ATR = 1.25
-HORIZON = 7                    # time stop (jumlah bar, termasuk hari entry)
-COST_ROUNDTRIP = 0.004         # fee beli+jual + slippage kasar (0,4%). Sesuaikan dengan sekuritasmu.
+HORIZON = 7
+COST_ROUNDTRIP = 0.004
 
 # --- Filter IDX
-ADJUST_DIVIDENDS = False       # False = harga ter-adjust SPLIT saja; ex-dividend drop tetap ada seperti di trading nyata
-LOT_SIZE = 100                 # 1 lot = 100 lembar
-ANCHORS = ["BBCA.JK", "BBRI.JK", "BMRI.JK", "TLKM.JK", "ASII.JK"]   # saham super-likuid untuk cek satuan volume
-ANCHOR_MIN_VALUE = 2e10        # median nilai transaksi anchor < Rp 20 M/hari => hampir pasti volume dalam LOT
-CA_DOWN, CA_UP = 0.70, 1.40    # rasio close-to-close di luar batas ARA/ARB wajar => aksi korporasi / data error
+ADJUST_DIVIDENDS = False
+LOT_SIZE = 100
+ANCHORS = ["BBCA.JK", "BBRI.JK", "BMRI.JK", "TLKM.JK", "ASII.JK"]
+ANCHOR_MIN_VALUE = 2e10
+# CA_DOWN 0,70 -> 0,60: ARB maksimum 35% (rasio 0,65). Dengan 0,70 crash nyata dianggap glitch dan dihapus
+# dari data (ekor kiri hilang). Split 3:2 (rasio 0,667) tidak tertangkap; Yahoo biasanya sudah meng-adjust-nya.
+CA_DOWN, CA_UP = 0.60, 1.40
 SPLIT_FACTORS = [2, 3, 4, 5, 8, 10, 20, 25, 40, 50, 100]
-MAX_CA_EVENTS = 6              # lebih dari ini => data saham dianggap rusak dan dibuang
-MIN_LIQUID_WARN = 25           # peringatan jika kurang dari ini saham lolos filter likuiditas hari ini
-MIN_PRICE = 150                # hindari fraksi harga besar relatif terhadap stop
-MIN_VALUE_IDR = 5e9            # rata-rata nilai transaksi 20 hari (Rp). Cek: volume Yahoo IDX = lembar saham.
-SPEC_EXCLUDE_PCT = 0.10        # buang 10% teratas skor perilaku spekulatif (vol & lonjakan harian) di universe
-SPEC_JUMP = 0.09               # |return harian| >= 9% dihitung sebagai lonjakan
-REGIME_GATE = True             # tidak ada sinyal jika IHSG < MA50 atau breadth < BREADTH_MIN
+MAX_CA_EVENTS = 6
+# Koreksi satuan volume per-saham (lot <-> lembar = x100), dibatasi:
+UNIT_BAND = (80, 125)          # rasio median sesudah/sebelum harus ~100x (dulu 60-170x)
+UNIT_WIN = 20                  # jendela median (hari bursa)
+UNIT_CONFIRM_MIN = 3           # minimal saham (termasuk dirinya) dengan pergeseran searah di sekitar tanggal yang sama
+UNIT_CONFIRM_DAYS = 7          # toleransi tanggal (hari kalender)
+MIN_LIQUID_WARN = 25
+MIN_PRICE = 150
+MIN_VALUE_IDR = 5e9
+SPEC_EXCLUDE_PCT = 0.10
+SPEC_JUMP = 0.09
+REGIME_GATE = True
 BREADTH_MIN = 0.35
 
 # --- Validasi walk-forward
 WF_FOLDS = 5
-WF_TEST_DAYS = 120             # ~6 bulan bursa per fold
+WF_TEST_DAYS = 120
 MIN_TRAIN_ROWS = 15000
-MIN_OOF_TRADES = 60            # minimal jumlah trade out-of-sample (setelah de-duplikasi) agar threshold sah
-MIN_EXP_R = 0.10               # expectancy minimal (dalam R, setelah biaya) agar sinyal boleh dikirim
+MIN_OOF_TRADES = 60
+MIN_EXP_R = 0.10
 
-# --- Output
+# --- Output & eksekusi (aturan SAMA untuk label, OOF, live, dan log)
 MAX_SIGNALS = 5
-CORR_MAX = 0.75                # lewati kandidat yang korelasi 60-harinya > ini dengan sinyal terpilih
-ENTRY_CHASE_ATR = 0.5          # batas entry = close + 0,5 ATR (gap lebih tinggi -> jangan dikejar)
+CORR_MAX = 0.75
+CORR_WIN = 60
+ENTRY_CHASE_ATR = 0.5          # open > close + 0,5 ATR => trade dilewati
+SHADOW_MAX = 15                # maksimal kandidat shadow yang dicatat per hari
 LOG_PATH = "signals_log.csv"
 
 FEATURES = [
@@ -137,11 +179,12 @@ FEATURES = [
     "Ext_MA20_ATR",
     "IHSG_vs_MA50", "Breadth50", "Cross_Asset_Div", "SP500_Ret5", "USDIDR_Ret5",
 ]
-OPTIONAL_MACRO = ["SP500_Ret5", "USDIDR_Ret5", "Cross_Asset_Div"]   # boleh NaN jika fetch gagal
+OPTIONAL_MACRO = ["SP500_Ret5", "USDIDR_Ret5", "Cross_Asset_Div"]
 REQUIRED = [f for f in FEATURES if f not in OPTIONAL_MACRO]
 
-LOG_COLS = ["signal_date", "ticker", "prob", "close", "atr", "entry_date", "entry_price",
+LOG_COLS = ["signal_date", "ticker", "prob", "sent", "tag", "close", "atr", "entry_date", "entry_price",
             "tp", "sl", "status", "exit_date", "exit_price", "R_net", "days_held"]
+DONE = ["TP", "SL", "TIMEOUT"]
 
 
 # =============================================================================
@@ -155,7 +198,6 @@ def clean_index(idx) -> pd.DatetimeIndex:
 
 
 def _flatten(df: pd.DataFrame) -> pd.DataFrame:
-    """yfinance versi baru bisa mengembalikan kolom MultiIndex; ambil level yang berisi nama field."""
     if isinstance(df.columns, pd.MultiIndex):
         for lvl in range(df.columns.nlevels):
             if "Close" in df.columns.get_level_values(lvl):
@@ -178,9 +220,9 @@ def _tidy_ohlcv(df):
     df = df.dropna(subset=["Open", "High", "Low", "Close"])
     if len(df) == 0:
         return None
-    raw_last = df.index[-1]              # bar terakhir MENTAH (sebelum filter volume) - untuk diagnostik
+    raw_last = df.index[-1]
     raw_tail = "; ".join(f"{i:%d %b} C={r['Close']:.0f} V={r['Volume']:.0f}" for i, r in df.tail(3).iterrows())
-    df = df[df["Volume"] > 0]            # buang hari tanpa transaksi / suspensi / volume belum terisi
+    df = df[df["Volume"] > 0]
     df = df[df["High"] >= df["Low"]]
     df.attrs["raw_last"] = raw_last
     df.attrs["raw_tail"] = raw_tail
@@ -188,7 +230,7 @@ def _tidy_ohlcv(df):
 
 
 def drop_partial_bar(obj):
-    """Buang bar hari ini jika run terjadi sebelum bursa final (bar parsial merusak fitur & sinyal)."""
+    """Buang bar hari ini jika run terjadi sebelum bursa final."""
     if obj is None or len(obj) == 0:
         return obj
     now = datetime.now(WIB)
@@ -214,7 +256,7 @@ def fetch_universe(tickers):
                 df = _tidy_ohlcv(raw[t])
         except Exception as e:                  # noqa: BLE001
             log.warning("Parse batch %s gagal: %s", t, e)
-        if df is None or len(df) < MIN_HISTORY:   # coba ulang per-ticker
+        if df is None or len(df) < MIN_HISTORY:
             try:
                 df = _tidy_ohlcv(yf.Ticker(t).history(start=history_window()[0], end=history_window()[1],
                                                      interval="1d", auto_adjust=ADJUST_DIVIDENDS))
@@ -234,14 +276,13 @@ def fetch_universe(tickers):
 
 
 def expected_trading_day(now=None) -> pd.Timestamp:
-    """Hari bursa terakhir yang SEHARUSNYA sudah punya bar final (tanpa kalender libur):
-    hari ini jika hari kerja & lewat 16:30 WIB, selain itu hari kerja sebelumnya."""
+    """Hari bursa terakhir yang SEHARUSNYA sudah punya bar final, memperhitungkan akhir pekan DAN HOLIDAYS."""
     now = now or datetime.now(WIB)
     d = now.date()
-    if d.weekday() >= 5 or now.time() < MARKET_FINAL_TIME:
-        d = d - pd.Timedelta(days=1)
-    while d.weekday() >= 5:
-        d = d - pd.Timedelta(days=1)
+    if (not is_trading_day(d)) or now.time() < MARKET_FINAL_TIME:
+        d -= timedelta(days=1)
+    while not is_trading_day(d):
+        d -= timedelta(days=1)
     return pd.Timestamp(d)
 
 
@@ -253,7 +294,7 @@ def diagnose_freshness(global_last, expected, ihsg, diag):
     raw_last = [d for d in (diag.get("raw_last") or {}).values() if d is not None]
     raw_max = max(raw_last) if raw_last else None
     missing = int(np.busday_count((global_last + pd.Timedelta(days=1)).date(),
-                                  (expected + pd.Timedelta(days=1)).date()))
+                                  (expected + pd.Timedelta(days=1)).date(), holidays=sorted(HOLIDAYS)))
     lines = [f"Seharusnya bar terakhir: {expected:%d %b %Y}",
              f"Bar saham terakhir (dipakai): {global_last:%d %b %Y} ({missing} hari bursa tertinggal)",
              f"Bar IHSG terakhir: {ihsg_last:%d %b %Y}" if ihsg_last is not None else "Bar IHSG: n/a",
@@ -269,7 +310,7 @@ def diagnose_freshness(global_last, expected, ihsg, diag):
     if missing > MAX_MISSING_BARS_OK:
         lines.append(f"Penyebab: {missing} hari bursa tertinggal sekaligus - terlalu panjang untuk libur biasa.")
         return "problem", "\n".join(lines)
-    lines.append("Kemungkinan: libur bursa/cuti bersama, atau Yahoo belum memperbarui. Cek kalender BEI.")
+    lines.append(f"Kemungkinan: libur/cuti bersama yang belum ada di {HOLIDAYS_FILE}, atau Yahoo belum memperbarui.")
     return "holiday_or_lag", "\n".join(lines)
 
 
@@ -289,8 +330,6 @@ def fetch_close(symbol: str):
 # SANITASI DATA: aksi korporasi & satuan volume
 # =============================================================================
 def _snap_split(ratio: float):
-    """Snap rasio harga ke faktor split umum (toleransi 12%). Return (faktor, snapped).
-    snapped=False (right issue / glitch): harga dikoreksi, volume TIDAK disentuh."""
     inv = 1.0 / ratio if ratio < 1 else ratio
     f = min(SPLIT_FACTORS, key=lambda x: abs(inv / x - 1))
     if abs(inv / f - 1) <= 0.12:
@@ -299,11 +338,8 @@ def _snap_split(ratio: float):
 
 
 def fix_corporate_actions(df: pd.DataFrame):
-    """Yahoo biasanya sudah meng-adjust split, tapi tidak selalu (right issue, split kecil, reverse split).
-    Lonjakan close-to-close di luar batas ARA/ARB mustahil sebagai pergerakan wajar -> back-adjust histori
-    sebelumnya (harga x faktor, volume / faktor). Glitch satu-bar (turun lalu kembali) ikut terkoreksi.
-    Return (df_baru, events) ; df_baru None jika data terlalu rusak.
-    """
+    """Lonjakan close-to-close di luar [CA_DOWN, CA_UP] dianggap aksi korporasi/data error -> back-adjust.
+    CA_DOWN=0,60 supaya ARB nyata (rasio ~0,65) TIDAK dihapus dari data. Return (df_baru|None, events)."""
     c = df["Close"].values
     ratio = np.r_[np.nan, c[1:] / c[:-1]]
     ev = np.where((ratio < CA_DOWN) | (ratio > CA_UP))[0]
@@ -312,14 +348,14 @@ def fix_corporate_actions(df: pd.DataFrame):
         return df, []
     if len(ev) > MAX_CA_EVENTS:
         return None, [(df.index[i], float(ratio[i]), np.nan) for i in ev]
-    a = np.ones(len(df))      # faktor harga
-    av = np.ones(len(df))     # faktor volume (hanya untuk split bersih)
+    a = np.ones(len(df))
+    av = np.ones(len(df))
     for i in ev:
         a[i], snapped = _snap_split(float(ratio[i]))
         if snapped:
             av[i] = a[i]
-    rc = np.cumprod(a[::-1])[::-1]               # rc[k] = prod a[i] untuk i >= k
-    f = np.r_[rc[1:], 1.0]                       # bar j dikali produk a[i] untuk i > j
+    rc = np.cumprod(a[::-1])[::-1]
+    f = np.r_[rc[1:], 1.0]
     rcv = np.cumprod(av[::-1])[::-1]
     fv = np.r_[rcv[1:], 1.0]
     out = df.copy()
@@ -329,17 +365,18 @@ def fix_corporate_actions(df: pd.DataFrame):
     return out, [(df.index[i], float(ratio[i]), float(a[i])) for i in ev]
 
 
-def fix_volume_units(df: pd.DataFrame):
-    """Deteksi pergeseran satuan volume (lot <-> lembar = x100) di tengah histori, lalu samakan ke satuan
-    TERBARU. Hanya lompatan level median 10-hari yang berfaktor 60-170x yang disentuh."""
+def detect_volume_shifts(df: pd.DataFrame):
+    """Deteksi kandidat pergeseran satuan volume (x100 / x0,01). Return [(posisi_bar, faktor)].
+    Hanya kandidat: penerapan menunggu konfirmasi lintas-saham di sanitize_universe."""
     v = df["Volume"].astype(float)
-    before = v.rolling(10).median().shift(1)
-    after = v[::-1].rolling(10).median()[::-1]
+    before = v.rolling(UNIT_WIN).median().shift(1)
+    after = v[::-1].rolling(UNIT_WIN).median()[::-1]
     ratio = (after / before).replace([np.inf, -np.inf], np.nan)
-    flag = ((ratio >= 60) & (ratio <= 170)) | ((ratio <= 1 / 60) & (ratio >= 1 / 170))
+    lo, hi = UNIT_BAND
+    flag = ((ratio >= lo) & (ratio <= hi)) | ((ratio <= 1 / lo) & (ratio >= 1 / hi))
     pos = np.where(flag.values)[0]
     if len(pos) == 0:
-        return df, []
+        return []
     clusters, cur = [], [pos[0]]
     for x in pos[1:]:
         if x - cur[-1] <= 1:
@@ -350,7 +387,6 @@ def fix_volume_units(df: pd.DataFrame):
     clusters.append(cur)
     va = v.values
     lv = np.log10(va + 1.0)
-    g = np.ones(len(v))
     events = []
     for cl in clusters:
         mid = cl[len(cl) // 2]
@@ -362,16 +398,23 @@ def fix_volume_units(df: pd.DataFrame):
         w0, w1 = max(1, mid - 6), min(len(va) - 1, mid + 7)
         errs = [closer_after[w0:c].sum() + (~closer_after[c:w1]).sum() for c in range(w0, w1 + 1)]
         best = w0 + int(np.argmin(errs))
-        r = 100.0 if la > lb else 0.01
+        events.append((best, 100.0 if la > lb else 0.01))
+    return events
+
+
+def apply_volume_shifts(df: pd.DataFrame, events) -> pd.DataFrame:
+    g = np.ones(len(df))
+    for best, r in events:
         g[:best] *= r
-        events.append((df.index[best], r))
     out = df.copy()
-    out["Volume"] = va * g
-    return out, events
+    out["Volume"] = df["Volume"].values * g
+    return out
 
 
 def sanitize_universe(frames: dict):
-    clean, notes_ca, notes_vol, dropped = {}, [], [], []
+    """1) koreksi aksi korporasi per saham; 2) deteksi pergeseran satuan volume per saham;
+    3) terapkan HANYA yang dikonfirmasi >= UNIT_CONFIRM_MIN saham searah pada tanggal berdekatan."""
+    clean, notes_ca, dropped, cand = {}, [], [], {}
     for t, df in frames.items():
         d, ev = fix_corporate_actions(df)
         if d is None:
@@ -381,17 +424,31 @@ def sanitize_universe(frames: dict):
         for dt, r, a in ev:
             log.warning("%s aksi korporasi/data error %s: rasio %.3f -> koreksi x%.4f", t, dt.date(), r, a)
             notes_ca.append(t.replace(".JK", ""))
-        d, vev = fix_volume_units(d)
-        for dt, r in vev:
-            log.warning("%s pergeseran satuan volume %s: histori sebelumnya dikali %g", t, dt.date(), r)
-            notes_vol.append(t.replace(".JK", ""))
         clean[t] = d
+        cand[t] = detect_volume_shifts(d)
+
+    pts = [(t, clean[t].index[b], r) for t, evs in cand.items() for b, r in evs]
+    notes_vol = []
+    for t, evs in cand.items():
+        keep = []
+        for b, r in evs:
+            dt = clean[t].index[b]
+            n_conf = 1 + sum(1 for t2, d2, r2 in pts
+                             if t2 != t and (r2 > 1) == (r > 1) and abs((d2 - dt).days) <= UNIT_CONFIRM_DAYS)
+            if n_conf >= UNIT_CONFIRM_MIN:
+                keep.append((b, r))
+                log.warning("%s pergeseran satuan volume %s (x%g) DIKONFIRMASI %d saham -> histori dikoreksi.",
+                            t, dt.date(), r, n_conf)
+            else:
+                log.info("%s pergeseran volume %s (x%g) diabaikan: hanya %d saham (kemungkinan lonjakan nyata).",
+                         t, dt.date(), r, n_conf)
+        if keep:
+            clean[t] = apply_volume_shifts(clean[t], keep)
+            notes_vol.append(t.replace(".JK", ""))
     return clean, sorted(set(notes_ca)), sorted(set(notes_vol)), dropped
 
 
 def normalize_lot_units(frames: dict):
-    """Cek satuan volume global lewat saham anchor. Jika nilai transaksi anchor mustahil kecil,
-    volume dianggap LOT dan dikali 100 agar Close*Volume = Rupiah."""
     vals = []
     for t in ANCHORS:
         if t in frames:
@@ -411,7 +468,6 @@ def normalize_lot_units(frames: dict):
 
 
 def speculative_filter(frames: dict):
-    """Skor perilaku spekulatif RELATIF di dalam universe (robust terhadap rezim pasar)."""
     rows = {}
     for t, df in frames.items():
         ret = df["Close"].pct_change().tail(250)
@@ -426,9 +482,6 @@ def speculative_filter(frames: dict):
 # MACRO (tanpa look-ahead)
 # =============================================================================
 def asof_prev(feature: pd.Series, target_index: pd.DatetimeIndex) -> pd.Series:
-    """Nilai terakhir feature pada tanggal STRICTLY SEBELUM tiap tanggal target.
-    S&P 500 tanggal t-1 (tutup ~04:00 WIB hari t) adalah data terbaru yang diketahui saat IDX tutup hari t.
-    """
     left = pd.DataFrame({"date": target_index}).sort_values("date")
     right = feature.dropna().rename("v").reset_index()
     right.columns = ["date", "v"]
@@ -462,13 +515,14 @@ def build_macro(ihsg, sp, idr, frames):
 # =============================================================================
 def triple_barrier(o, h, l, c, atr):
     """Entry = OPEN bar t+1. TP = entry + TP_ATR*ATR_t, SL = entry - SL_ATR*ATR_t, horizon HORIZON bar.
-    Jika TP & SL tersentuh di bar yang sama -> SL menang. Gap melewati level -> exit di open.
-    Return: entry, outcome (1=TP, -1=SL, 0=timeout, NaN=belum bisa dihitung), exit price.
-    """
+    TP & SL di bar yang sama -> SL menang. Gap melewati level -> exit di open.
+    Return: entry, outcome (1=TP, -1=SL, 0=timeout, NaN), exit price, hold (bar dari hari sinyal sampai keluar).
+    Penolakan entry karena gap (open > close + ENTRY_CHASE_ATR*ATR) diterapkan oleh pemanggil."""
     n = len(c)
     out = np.full(n, np.nan)
     exitp = np.full(n, np.nan)
     entry = np.full(n, np.nan)
+    hold = np.full(n, np.nan)
     entry[:-1] = o[1:]
     tp = entry + TP_ATR * atr
     sl = entry - SL_ATR * atr
@@ -490,17 +544,17 @@ def triple_barrier(o, h, l, c, atr):
         active = valid & ~done & ~np.isnan(hk)
         if k > 1:
             g_sl = active & (ok_ <= sl)
-            out[g_sl] = -1; exitp[g_sl] = ok_[g_sl]; done |= g_sl; active &= ~g_sl
+            out[g_sl] = -1; exitp[g_sl] = ok_[g_sl]; hold[g_sl] = k; done |= g_sl; active &= ~g_sl
             g_tp = active & (ok_ >= tp)
-            out[g_tp] = 1; exitp[g_tp] = ok_[g_tp]; done |= g_tp; active &= ~g_tp
+            out[g_tp] = 1; exitp[g_tp] = ok_[g_tp]; hold[g_tp] = k; done |= g_tp; active &= ~g_tp
         h_sl = active & (lk <= sl)
-        out[h_sl] = -1; exitp[h_sl] = sl[h_sl]; done |= h_sl; active &= ~h_sl
+        out[h_sl] = -1; exitp[h_sl] = sl[h_sl]; hold[h_sl] = k; done |= h_sl; active &= ~h_sl
         h_tp = active & (hk >= tp)
-        out[h_tp] = 1; exitp[h_tp] = tp[h_tp]; done |= h_tp
+        out[h_tp] = 1; exitp[h_tp] = tp[h_tp]; hold[h_tp] = k; done |= h_tp
         if k == HORIZON:
             to = valid & ~done
-            out[to] = 0; exitp[to] = ck[to]; done |= to
-    return entry, out, exitp
+            out[to] = 0; exitp[to] = ck[to]; hold[to] = k; done |= to
+    return entry, out, exitp, hold
 
 
 def simulate_trade(entry, atr, o, h, l, c, complete):
@@ -535,54 +589,51 @@ def build_stock_frame(df: pd.DataFrame, macro: pd.DataFrame) -> pd.DataFrame:
     c, h, l, o, v = d["Close"], d["High"], d["Low"], d["Open"], d["Volume"]
 
     ma20, ma50, ma200 = c.rolling(20).mean(), c.rolling(50).mean(), c.rolling(200).mean()
-    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)   # [FIX] ATR benar
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
     atr14, atr5, atr20 = tr.rolling(14).mean(), tr.rolling(5).mean(), tr.rolling(20).mean()
     value = c * v
 
     d["MA50"], d["MA200"], d["ATR14"] = ma50, ma200, atr14
     d["ValueMA20"] = value.rolling(20).mean()
 
-    # konteks tren
     d["Dist_MA200"] = c / ma200 - 1
     d["MA50_Slope"] = ma50 / ma50.shift(10) - 1
     d["ATR_Pct"] = atr14 / c
-    # setup (kompresi & kedekatan ke high)
     d["ATR_Compress"] = atr5 / atr20
     bbw = 4 * c.rolling(20).std() / ma20
     d["BB_Width_Rel"] = bbw / bbw.rolling(60).mean()
     d["Dist_High20_ATR"] = (h.rolling(20).max() - c) / atr14
-    # trigger (hari ini dibanding 5/20 hari SEBELUMNYA)
     dr = (h - l) / c
     d["Range_Expansion"] = dr / dr.rolling(5).mean().shift(1)
     d["Value_Ratio"] = value / value.rolling(20).mean().shift(1)
     rng = (h - l).where((h - l) > 0)
     d["CLV"] = (((c - l) - (h - c)) / rng).fillna(0.0)
-    # penjaga "sudah terlalu jauh"
     d["Ext_MA20_ATR"] = (c - ma20) / atr14
 
-    # macro (ffill hanya kolom macro)
     d = d.join(macro, how="left")
     mcols = list(macro.columns)
     d[mcols] = d[mcols].ffill()
-    # kepemimpinan vs IHSG
     d["RS20"] = c.pct_change(20) - d["IHSG_Ret20"]
     d["RS60"] = c.pct_change(60) - d["IHSG_Ret60"]
 
-    # eligibility tingkat saham
     d["Elig_Stock"] = (c > ma200) & (c >= MIN_PRICE) & (d["ValueMA20"] >= MIN_VALUE_IDR)
 
-    # label
-    entry, out, exitp = triple_barrier(o.values, h.values, l.values, c.values, atr14.values)
-    d["Entry"], d["Outcome"], d["Exit"] = entry, out, exitp
+    # label - aturan IDENTIK dengan live: open besok > close + 0,5 ATR => tidak ada trade
+    entry, out, exitp, hold = triple_barrier(o.values, h.values, l.values, c.values, atr14.values)
+    skip = entry > (c.values + ENTRY_CHASE_ATR * atr14.values)
+    out = np.where(skip, np.nan, out)
+    exitp = np.where(skip, np.nan, exitp)
+    hold = np.where(skip, np.nan, hold)
+    d["Entry"], d["Outcome"], d["Exit"], d["Hold"] = entry, out, exitp, hold
+    d["Skip_Gap"] = skip
     d["R_Net"] = r_multiple(d["Entry"], d["Exit"], d["ATR14"])
     d["Y"] = np.where(np.isnan(out), np.nan, (out == 1).astype(float))
-    return d.replace([np.inf, -np.inf], np.nan)          # [FIX] inf -> NaN
+    return d.replace([np.inf, -np.inf], np.nan)
 
 
 def build_panel(frames: dict, macro: pd.DataFrame) -> pd.DataFrame:
     per = {t: build_stock_frame(df, macro) for t, df in frames.items()}
 
-    # fitur lintas-saham (tanpa look-ahead: hanya data hari yang sama)
     rs20 = pd.concat({t: d["RS20"] for t, d in per.items()}, axis=1)
     rs_rank = rs20.rank(axis=1, pct=True)
     above = pd.concat({t: (d["Close"] > d["MA50"]).astype(float).where(d["MA50"].notna())
@@ -600,6 +651,69 @@ def build_panel(frames: dict, macro: pd.DataFrame) -> pd.DataFrame:
 
 
 # =============================================================================
+# PEMILIHAN SINYAL - SATU LOGIKA untuk OOF (backtest) dan live
+# =============================================================================
+class CorrCache:
+    """Korelasi return CORR_WIN hari antar saham pada tiap hari (indeks = dpos panel), di-cache."""
+
+    def __init__(self, frames: dict, all_dates):
+        self.rets = pd.concat({t: f["Close"].pct_change() for t, f in frames.items()}, axis=1).reindex(all_dates)
+        self._c: dict = {}
+
+    def get(self, dp: int) -> pd.DataFrame:
+        if dp not in self._c:
+            self._c[dp] = self.rets.iloc[max(0, dp - CORR_WIN + 1): dp + 1].corr()
+        return self._c[dp]
+
+
+def _corr_val(corr: pd.DataFrame, a: str, b: str) -> float:
+    try:
+        v = corr.at[a, b]
+    except KeyError:
+        return 0.0
+    return 0.0 if pd.isna(v) else float(v)
+
+
+def pick_day(tickers: list, corr, max_n) -> list:
+    """tickers urut skor menurun (sudah bebas posisi terbuka). Greedy dengan filter korelasi dan batas jumlah.
+    Return indeks posisi (di list) yang dipilih."""
+    chosen = []
+    for i, t in enumerate(tickers):
+        if corr is not None and any(_corr_val(corr, t, tickers[j]) > CORR_MAX for j in chosen):
+            continue
+        chosen.append(i)
+        if max_n and len(chosen) >= max_n:
+            break
+    return chosen
+
+
+def select_trades(df: pd.DataFrame, corr_cache=None, max_n=MAX_SIGNALS) -> pd.DataFrame:
+    """Simulasi pemilihan harian seperti live: per hari ambil skor tertinggi, buang yang berkorelasi,
+    maksimal max_n, dan lewati saham yang posisinya masih berjalan (bebas lagi pada hari keluar sebenarnya).
+    df wajib punya: dpos, ticker, p, Hold."""
+    if df.empty:
+        return df
+    d = df.sort_values(["dpos", "p"], ascending=[True, False])
+    dpos, tick, hold = d["dpos"].to_numpy(), d["ticker"].to_numpy(), d["Hold"].to_numpy()
+    keep, free_at = [], {}
+    n, i = len(d), 0
+    while i < n:
+        j = i
+        while j < n and dpos[j] == dpos[i]:
+            j += 1
+        dp = int(dpos[i])
+        ks = [k for k in range(i, j) if free_at.get(tick[k], -1) <= dp]
+        if ks:
+            corr = corr_cache.get(dp) if (corr_cache is not None and len(ks) > 1) else None
+            for s in pick_day([tick[k] for k in ks], corr, max_n):
+                k = ks[s]
+                keep.append(k)
+                free_at[tick[k]] = dp + int(hold[k])
+        i = j
+    return d.iloc[keep]
+
+
+# =============================================================================
 # MODEL, WALK-FORWARD, KALIBRASI, THRESHOLD
 # =============================================================================
 def fit_model(X, y):
@@ -610,19 +724,6 @@ def fit_model(X, y):
     )
     m.fit(X, y)
     return m
-
-
-def dedupe_signals(df: pd.DataFrame, horizon: int = HORIZON) -> pd.DataFrame:
-    """Satu trade per saham per `horizon` hari bursa (sinyal beruntun pada saham yang sama = satu posisi)."""
-    if df.empty:
-        return df
-    df = df.sort_values(["ticker", "dpos"])
-    keep, last = [], {}
-    for idx, t, dp in zip(df.index, df["ticker"].values, df["dpos"].values):
-        if t not in last or dp - last[t] >= horizon:
-            keep.append(idx)
-            last[t] = dp
-    return df.loc[keep]
 
 
 def trade_stats(df: pd.DataFrame) -> dict:
@@ -640,7 +741,7 @@ def trade_stats(df: pd.DataFrame) -> dict:
 
 def walk_forward(train_df: pd.DataFrame):
     last = int(train_df["dpos"].max())
-    gap = HORIZON + 2                                   # purge: label tumpang-tindih tidak boleh bocor
+    gap = HORIZON + 2
     oof, rows = [], []
     for f in range(WF_FOLDS):
         te_end = last - (WF_FOLDS - 1 - f) * WF_TEST_DAYS
@@ -650,11 +751,10 @@ def walk_forward(train_df: pd.DataFrame):
         if len(tr) < MIN_TRAIN_ROWS or len(te) == 0 or tr["Y"].sum() < 50:
             log.warning("Fold %d dilewati (train=%d, test=%d)", f + 1, len(tr), len(te))
             continue
-        # Guard: label sampel train (dpos + HORIZON) tidak boleh menyentuh periode test, untuk SEMUA saham.
         assert int(tr["dpos"].max()) + HORIZON < te_start, "purge gap tidak cukup (label bocor ke test)"
         m = fit_model(tr[FEATURES], tr["Y"].astype(int))
         p = m.predict_proba(te[FEATURES])[:, 1]
-        t2 = te[["date", "dpos", "ticker", "Y", "Outcome", "R_Net", "Regime_OK"]].copy()
+        t2 = te[["date", "dpos", "ticker", "Y", "Outcome", "R_Net", "Hold", "Regime_OK"]].copy()
         t2["p"], t2["fold"] = p, f + 1
         oof.append(t2)
         y = te["Y"].astype(int).values
@@ -668,20 +768,35 @@ def walk_forward(train_df: pd.DataFrame):
     return pd.concat(oof, ignore_index=True), pd.DataFrame(rows)
 
 
-def select_threshold(oof: pd.DataFrame):
+def select_threshold(oof: pd.DataFrame, corr_cache):
+    """Threshold dipilih dari expectancy OOF yang disimulasikan dengan ATURAN LIVE
+    (maks MAX_SIGNALS/hari, filter korelasi, kunci posisi)."""
     gate = oof["Regime_OK"].astype(bool) if REGIME_GATE else pd.Series(True, index=oof.index)
     if gate.sum() == 0:
         return None, trade_stats(oof.iloc[0:0])
-    base = trade_stats(dedupe_signals(oof[gate]))
+    base = trade_stats(select_trades(oof[gate], None, max_n=None))       # semua kandidat, hanya kunci posisi
     best = None
     for thr in np.unique(np.quantile(oof.loc[gate, "p"], np.linspace(0.50, 0.995, 100))):
-        st = trade_stats(dedupe_signals(oof[gate & (oof["p"] >= thr)]))
+        st = trade_stats(select_trades(oof[gate & (oof["p"] >= thr)], corr_cache))
         if st["n"] < MIN_OOF_TRADES or not st["expR"] >= MIN_EXP_R:
             continue
         score = st["expR"] * np.sqrt(st["n"])
         if best is None or score > best["score"]:
             best = dict(st, thr=float(thr), score=float(score))
     return best, base
+
+
+def pick_signals(cands: pd.DataFrame, corr_cache, last_dp: int, open_tickers: set):
+    """Return (terkirim, shadow). Memakai pick_day yang sama dengan backtest."""
+    c = cands.sort_values("p", ascending=False)
+    free = c[~c["ticker"].isin(open_tickers)]
+    if free.empty:
+        return free, free
+    corr = corr_cache.get(last_dp) if len(free) > 1 else None
+    sel = pick_day(free["ticker"].tolist(), corr, MAX_SIGNALS)
+    sent = free.iloc[sel]
+    rest = free[~free["ticker"].isin(sent["ticker"])].head(SHADOW_MAX)
+    return sent, rest
 
 
 # =============================================================================
@@ -695,7 +810,7 @@ def tick_size(p: float) -> int:
     return 25
 
 
-def round_tick(p: float, mode: str = "down") -> float:
+def round_tick(p: float, mode: str = "near") -> float:
     t = tick_size(p)
     q = p / t
     if mode == "down":
@@ -709,10 +824,14 @@ def idr(x: float) -> str:
     return f"{x:,.0f}".replace(",", ".")
 
 
+def _plain(text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", text))
+
+
 def send_telegram(text: str, dry_run: bool = False) -> bool:
     if dry_run:
         print("\n" + "=" * 70 + "\n[DRY-RUN] pesan Telegram:\n" + "=" * 70)
-        print(html.unescape(text.replace("<b>", "").replace("</b>", "").replace("<code>", "").replace("</code>", "")))
+        print(_plain(text))
         return True
     token, chat_id = os.environ.get("TELEGRAM_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
@@ -726,12 +845,16 @@ def send_telegram(text: str, dry_run: bool = False) -> bool:
         cur += line + "\n"
     if cur.strip():
         chunks.append(cur)
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
     ok = True
     for ch in chunks:
         try:
-            r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                              json={"chat_id": chat_id, "text": ch, "parse_mode": "HTML",
-                                    "disable_web_page_preview": True}, timeout=20)
+            r = requests.post(url, json={"chat_id": chat_id, "text": ch, "parse_mode": "HTML",
+                                         "disable_web_page_preview": True}, timeout=20)
+            if r.status_code == 400 and "parse" in r.text.lower():
+                log.warning("Telegram menolak HTML (%s) - kirim ulang sebagai teks polos.", r.text[:120])
+                r = requests.post(url, json={"chat_id": chat_id, "text": _plain(ch),
+                                             "disable_web_page_preview": True}, timeout=20)
             if r.status_code != 200:
                 log.error("Telegram HTTP %s: %s", r.status_code, r.text[:200])
                 ok = False
@@ -751,6 +874,8 @@ def load_log(path: str) -> pd.DataFrame:
             for c in LOG_COLS:
                 if c not in df.columns:
                     df[c] = np.nan
+            df["sent"] = df["sent"].fillna(1)           # log lama (V8) = semua terkirim
+            df["tag"] = df["tag"].fillna("OK")
             return df[LOG_COLS]
         except Exception as e:                      # noqa: BLE001
             log.error("Gagal membaca %s: %s", path, e)
@@ -758,74 +883,69 @@ def load_log(path: str) -> pd.DataFrame:
 
 
 def update_log(lg: pd.DataFrame, frames: dict) -> pd.DataFrame:
-    """Evaluasi semua sinyal yang belum selesai dengan aturan yang SAMA dengan label training."""
+    """Evaluasi sinyal yang belum selesai dengan aturan IDENTIK dengan label training (termasuk skip gap)."""
     lg = lg.copy()
     for idx, row in lg[lg["status"].isin(["PENDING", "OPEN"])].iterrows():
         df = frames.get(row["ticker"])
         if df is None:
             continue
-        pos = df.index.searchsorted(pd.Timestamp(row["signal_date"]), side="right")   # bar pertama setelah sinyal
+        pos = df.index.searchsorted(pd.Timestamp(row["signal_date"]), side="right")
         if pos >= len(df):
-            continue                                                                # bar entry belum ada
-        entry = float(df["Open"].iloc[pos])
-        seg = df.iloc[pos: pos + HORIZON]
-        status, i, px = simulate_trade(entry, float(row["atr"]), seg["Open"].values, seg["High"].values,
-                                       seg["Low"].values, seg["Close"].values, complete=(len(seg) == HORIZON))
+            continue
+        entry, atr = float(df["Open"].iloc[pos]), float(row["atr"])
         lg.at[idx, "entry_date"] = df.index[pos]
         lg.at[idx, "entry_price"] = entry
-        lg.at[idx, "tp"] = entry + TP_ATR * float(row["atr"])
-        lg.at[idx, "sl"] = entry - SL_ATR * float(row["atr"])
+        if entry > float(row["close"]) + ENTRY_CHASE_ATR * atr:
+            lg.at[idx, "status"] = "SKIPPED"            # gap terlalu tinggi: tidak ada trade
+            continue
+        seg = df.iloc[pos: pos + HORIZON]
+        status, i, px = simulate_trade(entry, atr, seg["Open"].values, seg["High"].values,
+                                       seg["Low"].values, seg["Close"].values, complete=(len(seg) == HORIZON))
+        lg.at[idx, "tp"] = entry + TP_ATR * atr
+        lg.at[idx, "sl"] = entry - SL_ATR * atr
         lg.at[idx, "status"] = status
         if status != "OPEN":
             lg.at[idx, "exit_date"] = seg.index[i]
             lg.at[idx, "exit_price"] = px
-            lg.at[idx, "R_net"] = r_multiple(entry, px, float(row["atr"]))
+            lg.at[idx, "R_net"] = r_multiple(entry, px, atr)
             lg.at[idx, "days_held"] = i + 1
     return lg
 
 
+def _exp_txt(df: pd.DataFrame) -> str:
+    return f"{len(df)} trade, {df['R_net'].astype(float).mean():+.2f}R"
+
+
 def log_summary(lg: pd.DataFrame) -> str:
-    closed = lg[lg["status"].isin(["TP", "SL", "TIMEOUT"])]
-    n_open = int(lg["status"].isin(["PENDING", "OPEN"]).sum())
+    sent = lg[lg["sent"].astype(float) == 1]
+    closed = sent[sent["status"].isin(DONE)]
+    n_open = int(sent["status"].isin(["PENDING", "OPEN"]).sum())
+    n_skip = int((sent["status"] == "SKIPPED").sum())
+    shadow = lg[(lg["sent"].astype(float) == 0) & lg["status"].isin(DONE)]
+    extra = []
+    for tag, label in (("OK", "shadow"), ("RISKOFF", "shadow risk-off")):
+        s = shadow[shadow["tag"] == tag]
+        if len(s):
+            extra.append(f"{label}: {_exp_txt(s)}")
+    tail = (" | " + " | ".join(extra)) if extra else ""
     if closed.empty:
-        return f"Forward-test: belum ada trade selesai ({n_open} berjalan)."
+        return f"Forward-test: belum ada trade selesai ({n_open} berjalan, {n_skip} dilewati gap){tail}."
     r = closed["R_net"].astype(float)
     g, ls = r[r > 0].sum(), -r[r < 0].sum()
     pf = g / ls if ls > 0 else float("inf")
     return (f"Forward-test: {len(closed)} trade selesai | TP {int((closed.status == 'TP').sum())} / "
             f"SL {int((closed.status == 'SL').sum())} / TO {int((closed.status == 'TIMEOUT').sum())} | "
             f"winrate(TP) {100 * (closed.status == 'TP').mean():.0f}% | expectancy {r.mean():+.2f}R | "
-            f"PF {pf:.2f} | {n_open} berjalan")
-
-
-# =============================================================================
-# PEMILIHAN SINYAL LIVE
-# =============================================================================
-def pick_signals(cands: pd.DataFrame, frames: dict, open_tickers: set) -> pd.DataFrame:
-    cands = cands[~cands["ticker"].isin(open_tickers)].sort_values("p", ascending=False)
-    chosen = []
-    if cands.empty:
-        return cands
-    rets = pd.concat({t: frames[t]["Close"].pct_change().tail(60) for t in cands["ticker"]}, axis=1)
-    corr = rets.corr()
-    for _, row in cands.iterrows():
-        t = row["ticker"]
-        if any(corr.loc[t, s] > CORR_MAX for s in chosen if t in corr.index and s in corr.columns):
-            continue
-        chosen.append(t)
-        if len(chosen) >= MAX_SIGNALS:
-            break
-    return cands[cands["ticker"].isin(chosen)].set_index("ticker").loc[chosen].reset_index()
+            f"PF {pf:.2f} | {n_open} berjalan, {n_skip} dilewati gap{tail}")
 
 
 def trade_plan(row) -> dict:
     close, atr = float(row["Close"]), float(row["ATR14"])
-    stop = round_tick(close - SL_ATR * atr, "down")
-    target = round_tick(close + TP_ATR * atr, "down")
-    max_entry = round_tick(close + ENTRY_CHASE_ATR * atr, "down")
-    risk = close - stop
-    return dict(close=close, atr=atr, stop=stop, target=target, max_entry=max_entry,
-                rr=(target - close) / risk if risk > 0 else np.nan, risk_pct=100 * risk / close)
+    sl_d, tp_d = SL_ATR * atr, TP_ATR * atr
+    return dict(close=close, atr=atr, sl_d=sl_d, tp_d=tp_d,
+                max_entry=round_tick(close + ENTRY_CHASE_ATR * atr, "down"),
+                ref_stop=round_tick(close - sl_d), ref_target=round_tick(close + tp_d),
+                rr=tp_d / sl_d, risk_pct=100 * sl_d / close)
 
 
 # =============================================================================
@@ -838,6 +958,20 @@ def main(argv=None) -> int:
     ap.add_argument("--force", action="store_true", help="abaikan cek 'bursa libur / data belum update'")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    def finish(msg, lg=None, code=0):
+        ok = send_telegram(msg, args.dry_run)
+        if lg is not None and not args.dry_run:
+            lg.to_csv(args.log, index=False)
+        return code if (ok or args.dry_run) else 2
+
+    short = lambda xs: html.escape(", ".join(x.replace(".JK", "") for x in xs))
+
+    today = datetime.now(WIB).date()
+    if not args.force and not is_trading_day(today):
+        log.info("Hari ini (%s) bukan hari bursa (akhir pekan/HOLIDAYS) - tidak ada scan. Pakai --force untuk menimpa.",
+                 today)
+        return 0
 
     # ---------------- 1. DATA ----------------
     tickers = [t + ".JK" for t in KOMPAS100]
@@ -853,19 +987,16 @@ def main(argv=None) -> int:
         time.sleep(RETRY_WAIT_SEC)
         frames, failed = fetch_universe(tickers)
     n_downloaded = len(frames)
-    ok_ratio = len(frames) / len(tickers)
     log.info("Data OK: %d/%d | gagal: %s", len(frames), len(tickers), failed)
-    if ok_ratio < MIN_UNIVERSE_OK:
-        msg = (f"❌ <b>Scanner V8 GAGAL</b>: data hanya {len(frames)}/{len(tickers)} saham "
-               f"(gagal: {html.escape(', '.join(failed[:30]))}). Ini kegagalan DATA, bukan 'tidak ada sinyal'.")
-        send_telegram(msg, args.dry_run)
-        return 1
+    if len(frames) / len(tickers) < MIN_UNIVERSE_OK:
+        return finish(f"❌ <b>Scanner V8 GAGAL</b>: data hanya {len(frames)}/{len(tickers)} saham "
+                      f"(gagal: {html.escape(', '.join(failed[:30]))}). Ini kegagalan DATA, bukan 'tidak ada sinyal'.",
+                      code=1)
 
     try:
         ihsg = drop_partial_bar(fetch_close("^JKSE"))
     except Exception as e:                                  # noqa: BLE001
-        send_telegram(f"❌ <b>Scanner V8 GAGAL</b>: data IHSG tidak bisa diambil ({html.escape(str(e))}).", args.dry_run)
-        return 1
+        return finish(f"❌ <b>Scanner V8 GAGAL</b>: data IHSG tidak bisa diambil ({html.escape(str(e))}).", code=1)
     sp = idr_s = None
     for name, sym in (("S&P500", "^GSPC"), ("USDIDR", "USDIDR=X")):
         try:
@@ -878,22 +1009,14 @@ def main(argv=None) -> int:
             log.warning("Data %s gagal (%s) - fitur terkait diisi NaN.", name, e)
 
     global_last = max(df.index[-1] for df in frames.values())
-    first_dates = pd.Series({t: df.index[0] for t, df in frames.items()})
-    log.info("Fetch %s WIB | rentang data: %s s/d %s (median awal %s, %d saham dengan histori >= 6,5 th)",
-             datetime.now(WIB).strftime("%Y-%m-%d %H:%M"), first_dates.min().date(), global_last.date(),
-             first_dates.median().date(), int((first_dates <= global_last - pd.DateOffset(years=6, months=6)).sum()))
     status, why = diagnose_freshness(global_last, expected, ihsg, FETCH_DIAG)
     if status != "fresh" and not args.force:
         run_t = datetime.now(WIB).strftime("%d %b %Y %H:%M")
         if status == "problem":
-            msg = (f"❌ <b>Scanner V8: DATA YAHOO TIDAK SEGAR</b> (run {run_t} WIB)\n{html.escape(why)}\n"
-                   f"Tidak ada sinyal dikirim. Ini masalah DATA, bukan 'tidak ada sinyal'.")
-            send_telegram(msg, args.dry_run)
-            return 1
-        msg = (f"ℹ️ <b>Scanner V8</b>: data belum diperbarui / kemungkinan bursa libur (run {run_t} WIB)\n"
-               f"{html.escape(why)}\nTidak ada sinyal dikirim.")
-        send_telegram(msg, args.dry_run)
-        return 0
+            return finish(f"❌ <b>Scanner V8: DATA YAHOO TIDAK SEGAR</b> (run {run_t} WIB)\n{html.escape(why)}\n"
+                          f"Tidak ada sinyal dikirim. Ini masalah DATA, bukan 'tidak ada sinyal'.", code=1)
+        return finish(f"ℹ️ <b>Scanner V8</b>: data belum diperbarui / kemungkinan bursa libur (run {run_t} WIB)\n"
+                      f"{html.escape(why)}\nTidak ada sinyal dikirim.")
     stale = [t for t, df in frames.items() if df.index[-1] < global_last]
     if stale:
         log.warning("Bar terakhir tertinggal (suspensi/delisting?): %s", stale)
@@ -904,12 +1027,13 @@ def main(argv=None) -> int:
     if ca_names:
         data_notes.append(f"Koreksi aksi korporasi/data: {html.escape(', '.join(ca_names))}")
     if vol_names:
-        data_notes.append(f"Koreksi satuan volume: {html.escape(', '.join(vol_names))}")
+        data_notes.append(f"Koreksi satuan volume (terkonfirmasi lintas-saham): {html.escape(', '.join(vol_names))}")
     if bad:
         data_notes.append(f"Dibuang (data rusak): {html.escape(', '.join(b.replace('.JK', '') for b in bad))}")
     if unit_mult > 1:
         data_notes.append(f"⚠️ Volume Yahoo terdeteksi dalam LOT, dikali {unit_mult} otomatis")
 
+    frames_all = dict(frames)               # untuk evaluasi log: sinyal lama tetap dievaluasi walau saham tersaring
     dropped, _ = speculative_filter(frames)
     for t in dropped:
         frames.pop(t, None)
@@ -919,22 +1043,21 @@ def main(argv=None) -> int:
     macro = build_macro(ihsg, sp, idr_s, frames)
     panel = build_panel(frames, macro)
     last_date = panel["date"].max()
+    corr_cache = CorrCache(frames, np.sort(panel["date"].unique()))
 
     labeled = panel[panel["Elig_Stock"] & panel["Y"].notna()].dropna(subset=REQUIRED)
     log.info("Panel: %d baris | training eligible: %d | base rate TP: %.1f%%",
              len(panel), len(labeled), 100 * labeled["Y"].mean() if len(labeled) else float("nan"))
 
     # ---------------- 2. VALIDASI WALK-FORWARD ----------------
-    oof, wf = walk_forward(labeled)
+    oof, wf = (walk_forward(labeled) if len(labeled) else (None, pd.DataFrame()))
     best = base = None
     if oof is not None:
         log.info("\n%s", wf.round(3).to_string(index=False))
-        best, base = select_threshold(oof)
+        best, base = select_threshold(oof, corr_cache)
 
-    lg = load_log(args.log)
-    lg = update_log(lg, frames)
-    short = lambda xs: html.escape(", ".join(x.replace(".JK", "") for x in xs))
-    header = [f"📊 <b>KOMPAS100 Swing Scanner V8</b> — data s/d {last_date:%d %b %Y}",
+    lg = update_log(load_log(args.log), frames_all)
+    header = [f"📊 <b>KOMPAS100 Swing Scanner V8.1</b> — data s/d {last_date:%d %b %Y}",
               f"Unduh Yahoo: {n_downloaded}/{len(tickers)} berhasil"
               + (f" | GAGAL: {short(failed)}" if failed else " | gagal: tidak ada")
               + (f" | bar tertinggal: {short(stale)}" if stale else "")]
@@ -954,42 +1077,34 @@ def main(argv=None) -> int:
     header.append(f"Kandidat eligible hari ini: {n_elig}/{len(live_all)} saham "
                   f"(harga > MA200, harga ≥ Rp {MIN_PRICE}, nilai transaksi ≥ Rp {MIN_VALUE_IDR / 1e9:.0f} M)")
     if n_liq < MIN_LIQUID_WARN:
-        header.append(f"⚠️ Hanya {n_liq} saham lolos filter likuiditas (< {MIN_LIQUID_WARN}) - cek satuan volume / data Yahoo.")
+        header.append(f"⚠️ Hanya {n_liq} saham lolos filter likuiditas (&lt; {MIN_LIQUID_WARN}) - "
+                      f"cek satuan volume / data Yahoo.")
     header += data_notes
     live = live_all.dropna(subset=REQUIRED)
     regime_ok = bool(live["Regime_OK"].iloc[0]) if len(live) else False
-    ctx = (f"Regime: IHSG vs MA50 {100 * float(live['IHSG_vs_MA50'].iloc[0]):+.1f}% | "
-           f"breadth>MA50 {100 * float(live['Breadth50'].iloc[0]):.0f}% → "
-           f"{'OK' if regime_ok else 'RISK-OFF'}") if len(live) else "Regime: n/a"
-    header.append(ctx)
+    header.append((f"Regime: IHSG vs MA50 {100 * float(live['IHSG_vs_MA50'].iloc[0]):+.1f}% | "
+                   f"breadth>MA50 {100 * float(live['Breadth50'].iloc[0]):.0f}% → "
+                   f"{'OK' if regime_ok else 'RISK-OFF'}") if len(live) else "Regime: n/a")
 
     # ---------------- gerbang validasi model ----------------
     if best is None:
         why = "walk-forward tidak bisa dijalankan (data kurang)" if oof is None else (
             f"tidak ada threshold dengan expectancy ≥ {MIN_EXP_R:+.2f}R & ≥ {MIN_OOF_TRADES} trade "
-            f"(baseline semua kandidat: {base['expR']:+.2f}R, n={base['n']})")
-        msg = "\n".join(header + ["", f"ℹ️ <b>Tidak ada sinyal.</b> Model belum lolos validasi: {html.escape(why)}.",
-                                  "Ini hasil validasi, bukan error data.", "", log_summary(lg)])
-        send_telegram(msg, args.dry_run)
-        if not args.dry_run:
-            lg.to_csv(args.log, index=False)
-        return 0
+            f"(aturan live: maks {MAX_SIGNALS}/hari, korelasi, kunci posisi; "
+            f"baseline semua kandidat: {base['expR']:+.2f}R, n={base['n']})")
+        return finish("\n".join(header + ["", f"ℹ️ <b>Tidak ada sinyal.</b> Model belum lolos validasi: "
+                                              f"{html.escape(why)}.",
+                                          "Ini hasil validasi, bukan error data.", "", log_summary(lg)]), lg)
 
-    # kalibrasi probabilitas (untuk tampilan) dari out-of-fold
     iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip").fit(oof["p"], oof["Y"].astype(int))
     val = [f"Validasi OOF (thr={best['thr']:.3f}): {best['n']} trade | TP {100 * best['tp']:.0f}% / "
            f"SL {100 * best['sl']:.0f}% / TO {100 * best['to']:.0f}% | expectancy {best['expR']:+.2f}R | PF {best['pf']:.2f}",
-           f"Baseline tanpa model: expectancy {base['expR']:+.2f}R (n={base['n']})"]
+           f"OOF disimulasikan dengan aturan live (maks {MAX_SIGNALS}/hari, korelasi ≤ {CORR_MAX}, kunci posisi, "
+           f"skip gap > {ENTRY_CHASE_ATR} ATR)",
+           f"Baseline semua kandidat: expectancy {base['expR']:+.2f}R (n={base['n']})"]
 
-    if REGIME_GATE and not regime_ok:
-        msg = "\n".join(header + val + ["", "⛔ <b>Regime RISK-OFF</b> — tidak ada sinyal beli hari ini.", "", log_summary(lg)])
-        send_telegram(msg, args.dry_run)
-        if not args.dry_run:
-            lg.to_csv(args.log, index=False)
-        return 0
-
-    # ---------------- model final & sinyal live ----------------
-    model = fit_model(labeled[FEATURES], labeled["Y"].astype(int))      # [FIX] baris live TIDAK ikut dilatih
+    # ---------------- model final & kandidat live ----------------
+    model = fit_model(labeled[FEATURES], labeled["Y"].astype(int))      # baris live TIDAK ikut dilatih
     imp = pd.Series(model.feature_importances_, index=FEATURES).sort_values(ascending=False)
     log.info("Feature importance:\n%s", imp.round(3).to_string())
 
@@ -997,44 +1112,67 @@ def main(argv=None) -> int:
     elig["p"] = model.predict_proba(elig[FEATURES])[:, 1] if len(elig) else []
     cands = elig[elig["p"] >= best["thr"]]
     open_t = set(lg.loc[lg["status"].isin(["PENDING", "OPEN"]), "ticker"])
-    sig = pick_signals(cands, frames, open_t)
-    log.info("Eligible: %d | lolos threshold: %d | final: %d", len(elig), len(cands), len(sig))
+    last_dp = int(live_all["dpos"].iloc[0])
+    risk_off = REGIME_GATE and not regime_ok
+    if risk_off:
+        free = cands[~cands["ticker"].isin(open_t)].sort_values("p", ascending=False)
+        sig, rest = free.iloc[0:0], free.head(SHADOW_MAX)
+    else:
+        sig, rest = pick_signals(cands, corr_cache, last_dp, open_t)
+    log.info("Eligible: %d | lolos threshold: %d | terkirim: %d | shadow: %d",
+             len(elig), len(cands), len(sig), len(rest))
+
+    # ---------------- catat log (terkirim + shadow) ----------------
+    tag = "RISKOFF" if risk_off else "OK"
+
+    def log_row(r, sent):
+        return dict(signal_date=last_date, ticker=r["ticker"], prob=round(float(r["p"]), 4), sent=sent,
+                    tag=tag, close=float(r["Close"]), atr=float(r["ATR14"]), entry_date=pd.NaT,
+                    entry_price=np.nan, tp=np.nan, sl=np.nan, status="PENDING", exit_date=pd.NaT,
+                    exit_price=np.nan, R_net=np.nan, days_held=np.nan)
+
+    new_rows = [log_row(r, 0) for _, r in rest.iterrows()] + [log_row(r, 1) for _, r in sig.iterrows()]
+
+    def merged_log():
+        if args.dry_run or not new_rows:
+            return lg
+        new = pd.DataFrame(new_rows, columns=LOG_COLS)
+        if len(lg):
+            dup = lg.set_index(["ticker", "signal_date"]).index
+            new = new[~new.set_index(["ticker", "signal_date"]).index.isin(dup)]
+        return pd.concat([lg, new], ignore_index=True) if len(new) else lg
+
+    shadow_note = f" ({len(rest)} kandidat dicatat sebagai shadow, tidak dikirim)" if len(rest) else ""
+
+    if risk_off:
+        return finish("\n".join(header + val + ["", f"⛔ <b>Regime RISK-OFF</b> — tidak ada sinyal beli hari ini."
+                                                    f"{shadow_note}", "", log_summary(lg)]), merged_log())
 
     if sig.empty:
         msg = "\n".join(header + val + ["", f"ℹ️ <b>Tidak ada sinyal hari ini</b> ({len(elig)} saham eligible, "
-                                          f"{len(cands)} lolos threshold sebelum filter posisi/korelasi).", "", log_summary(lg)])
-        send_telegram(msg, args.dry_run)
-        if not args.dry_run:
-            lg.to_csv(args.log, index=False)
-        return 0
+                                          f"{len(cands)} lolos threshold sebelum filter posisi/korelasi).{shadow_note}",
+                                        "", log_summary(lg)])
+        return finish(msg, merged_log())
 
-    lines = header + val + ["", f"🚨 <b>{len(sig)} sinyal</b> (entry di open besok; time stop {HORIZON} hari bursa)"]
-    new_rows = []
+    lines = header + val + ["", f"🚨 <b>{len(sig)} sinyal</b> (beli di OPEN besok; time stop {HORIZON} hari bursa)"]
     for _, r in sig.iterrows():
         tp_ = trade_plan(r)
         pc = float(iso.predict([r["p"]])[0])
         lines += [
             "", f"🔹 <b>{html.escape(r['ticker'].replace('.JK', ''))}</b>  | skor {r['p']:.2f} (kalibrasi OOF ≈ {100 * pc:.0f}% TP)",
-            f"   Close: <code>Rp {idr(tp_['close'])}</code>  | batas entry: <code>≤ Rp {idr(tp_['max_entry'])}</code>",
-            f"   Stop: <code>Rp {idr(tp_['stop'])}</code> (−{tp_['risk_pct']:.1f}%)  | Target: <code>Rp {idr(tp_['target'])}</code>",
-            f"   RR {tp_['rr']:.1f}:1  | ATR {100 * tp_['atr'] / tp_['close']:.1f}%  | RS-rank {100 * float(r['RS_Rank']):.0f}%",
+            f"   Close: <code>Rp {idr(tp_['close'])}</code>  | batas entry: <code>≤ Rp {idr(tp_['max_entry'])}</code> "
+            f"(open lebih tinggi → SKIP)",
+            f"   Setelah entry: stop = entry − <code>Rp {idr(tp_['sl_d'])}</code> (≈{tp_['risk_pct']:.1f}%) | "
+            f"target = entry + <code>Rp {idr(tp_['tp_d'])}</code>",
+            f"   Acuan jika entry = close: stop <code>Rp {idr(tp_['ref_stop'])}</code> / "
+            f"target <code>Rp {idr(tp_['ref_target'])}</code> | RR {tp_['rr']:.1f}:1 | "
+            f"ATR {100 * tp_['atr'] / tp_['close']:.1f}% | RS-rank {100 * float(r['RS_Rank']):.0f}%",
         ]
-        new_rows.append(dict(signal_date=last_date, ticker=r["ticker"], prob=round(float(r["p"]), 4),
-                             close=tp_["close"], atr=tp_["atr"], entry_date=pd.NaT, entry_price=np.nan,
-                             tp=np.nan, sl=np.nan, status="PENDING", exit_date=pd.NaT,
-                             exit_price=np.nan, R_net=np.nan, days_held=np.nan))
-    lines += ["", "Aturan: jangan kejar jika open > batas entry; geser stop ke breakeven setelah +1×ATR; "
-                  "keluar di close hari ke-" + str(HORIZON) + " jika belum kena TP/SL.", "", log_summary(lg)]
-    send_telegram("\n".join(lines), args.dry_run)
-
-    if not args.dry_run:
-        new = pd.DataFrame(new_rows, columns=LOG_COLS)
-        if len(lg):
-            dup = lg.set_index(["ticker", "signal_date"]).index
-            new = new[~new.set_index(["ticker", "signal_date"]).index.isin(dup)]
-        lg = pd.concat([lg, new], ignore_index=True) if len(new) else lg
-        lg.to_csv(args.log, index=False)
-    return 0
+    lines += ["", "Aturan (sama dengan backtest): hitung stop/target dari harga entry AKTUAL; jangan beli jika open "
+                  f"di atas batas entry; keluar di close hari ke-{HORIZON} jika belum kena TP/SL. "
+                  "Tidak ada geser stop (aturan itu belum pernah diuji).",
+              "", log_summary(lg)]
+    return finish("\n".join(lines), merged_log())
 
 
 if __name__ == "__main__":
